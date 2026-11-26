@@ -161,7 +161,7 @@ fn insert_info_v1_fields<'a>(
             dict.insert(b"length".into(), Bencode::Int(*length as i64));
 
             if let Some(md5sum) = md5sum {
-                dict.insert(b"md5sum".into(), Bencode::from(md5sum.as_bytes()));
+                dict.insert(b"md5sum".into(), Bencode::from(md5sum.as_ref()));
             }
         }
         FileMode::Multi { files } => {
@@ -393,7 +393,7 @@ impl<'a> From<&'a FileInfo<'a>> for Bencode<'a> {
         dict.insert(b"path".into(), Self::List(path));
 
         if let Some(md5sum) = &file_info.md5sum {
-            dict.insert(b"md5sum".into(), Self::from(md5sum.as_bytes()));
+            dict.insert(b"md5sum".into(), Self::from(md5sum.as_ref()));
         }
 
         Self::Dict(dict)

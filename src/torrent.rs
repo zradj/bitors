@@ -131,7 +131,7 @@ fn extract_info_v1_fields<'a>(
     let file_mode = match (
         dict.opt(b"files"),
         dict.opt(b"length"),
-        dict.opt_str(b"md5sum")?,
+        dict.opt_bytes(b"md5sum")?,
     ) {
         (Some(b), None, None) => {
             let files = b
@@ -200,7 +200,7 @@ pub trait IntoOwned {
 }
 
 /// An extension trait for [`BTreeMap`]. Provides helper functions to retrieve a [`Bencode`]
-/// element or a [`str`] value from the map. The values are removed from the map after
+/// element, a byte string, or a [`str`] value from the map. The values are removed from the map after
 /// any of the operations.
 trait DictExt<'a> {
     /// Optionally retrieve a [`Bencode`] element.
@@ -209,6 +209,10 @@ trait DictExt<'a> {
     /// Retrieve a required [`Bencode`] element from the map, returning an
     /// [`enum@Error`] if it is not present.
     fn require(&mut self, key: &[u8]) -> Result<Bencode<'a>, Error>;
+
+    /// Optionally retrieve a [`Bencode`] element and convert it to a byte string.
+    /// Returns an [`enum@Error`] if the element is not a byte string.
+    fn opt_bytes(&mut self, key: &[u8]) -> Result<Option<Cow<'a, [u8]>>, Error>;
 
     /// Optionally retrieve a [`Bencode`] element and convert it to [`str`].
     /// Returns an [`enum@Error`] if the element is not valid UTF-8.
@@ -234,6 +238,13 @@ impl<'a> DictExt<'a> for BTreeMap<Cow<'a, [u8]>, Bencode<'a>> {
         self.opt(key).ok_or(Error::MissingField(
             String::from_utf8_lossy(key).into_owned(),
         ))
+    }
+
+    fn opt_bytes(&mut self, key: &[u8]) -> Result<Option<Cow<'a, [u8]>>, Error> {
+        self.opt(key)
+            .map(Bencode::into_bytes)
+            .transpose()
+            .map_err(Error::from)
     }
 
     fn opt_str(&mut self, key: &[u8]) -> Result<Option<Cow<'a, str>>, Error> {
@@ -818,13 +829,10 @@ impl Torrent<'_> {
         matches!(self.meta, TorrentMeta::Hybrid { .. })
     }
 
-    /// Returns a vector of the torrent's tracker tiers or an empty vector if none are present.
+    /// Returns the torrent's tracker tiers, or an empty slice if none are present.
     #[must_use]
-    pub fn tracker_tiers(&self) -> Vec<&TrackerTier> {
-        match &self.tracker_tiers {
-            Some(tracker_tiers) => tracker_tiers.iter().collect(),
-            None => vec![],
-        }
+    pub fn tracker_tiers(&self) -> &[TrackerTier] {
+        self.tracker_tiers.as_deref().unwrap_or_default()
     }
 
     /// Computes the SHA-1 info hash of a v1-only or hybrid torrent.
@@ -939,11 +947,11 @@ impl Torrent<'_> {
 impl Torrent<'_> {
     /// Returns a reference to this torrent's name.
     #[must_use]
-    pub fn name(&self) -> &Cow<'_, str> {
+    pub fn name(&self) -> &str {
         match &self.meta {
-            TorrentMeta::V1 { info } => &info.name,
-            TorrentMeta::V2 { info, .. } => &info.name,
-            TorrentMeta::Hybrid { info, .. } => &info.name,
+            TorrentMeta::V1 { info } => info.name(),
+            TorrentMeta::V2 { info, .. } => info.name(),
+            TorrentMeta::Hybrid { info, .. } => info.name(),
         }
     }
 
@@ -1248,8 +1256,8 @@ pub enum FileMode<'a> {
     Single {
         /// The length of the file in bytes.
         length: u64,
-        /// An optional 128-bit MD5 hash of the file.
-        md5sum: Option<Cow<'a, str>>,
+        /// An optional MD5 hash of the file. See [`FileInfo::md5sum`] for its format.
+        md5sum: Option<Cow<'a, [u8]>>,
     },
     /// The torrent contains several files.
     Multi {
@@ -1310,8 +1318,12 @@ pub struct FileInfo<'a> {
     pub attr: Option<FileInfoAttr>,
     /// The length of the file in bytes.
     pub length: u64,
-    /// An optional 128-bit MD5 hash of the file.
-    pub md5sum: Option<Cow<'a, str>>,
+    /// An optional MD5 hash of the file.
+    ///
+    /// [BEP 3](https://www.bittorrent.org/beps/bep_0003.html) does not define this field. It is
+    /// usually 32 hexadecimal characters, but some torrents store the 16 raw bytes of the hash
+    /// instead, so it is kept as a byte string.
+    pub md5sum: Option<Cow<'a, [u8]>>,
     /// The file's path. Represented as a vector of path components.
     pub path: Vec<Cow<'a, str>>,
     /// The fields of this dictionary that are not recognized by this crate
@@ -1419,7 +1431,7 @@ impl<'a> TryFrom<Bencode<'a>> for FileInfo<'a> {
             .try_into()
             .map_err(|_| Error::IllegalFieldValue("length"))?;
 
-        let md5sum = dict.opt_str(b"md5sum")?;
+        let md5sum = dict.opt_bytes(b"md5sum")?;
 
         let path = dict
             .require(b"path")?
@@ -2141,6 +2153,31 @@ mod tests {
             torrent.info_hash_v1(),
             Some(Sha1::digest(&info_bytes).into())
         );
+    }
+
+    #[test]
+    fn test_binary_md5sum_is_accepted() {
+        let mut info = v1_info().into_dict().unwrap();
+        let Some(Bencode::List(files)) = info.get_mut(b"files".as_slice()) else {
+            panic!("expected a files list");
+        };
+        let Bencode::Dict(file) = &mut files[0] else {
+            panic!("expected a file dictionary");
+        };
+        file.insert(b"md5sum".into(), vec![0xff; 16].into());
+        let info = Bencode::Dict(info);
+        let data = torrent_bytes(&info, None);
+
+        let torrent = parse_torrent(&data).unwrap();
+        let TorrentMeta::V1 { info: parsed } = &torrent.meta else {
+            panic!("expected a v1 torrent");
+        };
+        let FileMode::Multi { files } = &parsed.kind().file_mode else {
+            panic!("expected a multi-file torrent");
+        };
+
+        assert_eq!(files[0].md5sum.as_deref(), Some([0xff; 16].as_slice()));
+        assert_eq!(torrent.to_bencode().encode(), data);
     }
 
     #[test]

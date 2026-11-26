@@ -98,9 +98,8 @@ impl From<&Torrent<'_>> for MagnetLink {
     fn from(torrent: &Torrent) -> Self {
         let trackers = torrent
             .tracker_tiers()
-            .into_iter()
-            .cloned()
-            .flat_map(|tier| tier.0)
+            .iter()
+            .flat_map(|tier| tier.iter().cloned())
             .collect();
 
         let info_hashes = match (torrent.info_hash_v1(), torrent.info_hash_v2()) {
